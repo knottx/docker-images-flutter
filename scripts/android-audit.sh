@@ -51,7 +51,7 @@ machine_name() {
         b700) echo aarch64 ;;
         0300) echo x86 ;;
         2800) echo arm ;;
-        f300) echo riscv ;;
+        f300) echo riscv64 ;;
         *) echo "machine-0x$1" ;;
     esac
 }
@@ -196,12 +196,13 @@ maven_aapt2() {
 
 # Counts host executables (ELF with a program interpreter, or static) per
 # architecture under each directory. Libraries are left out: the Android SDK
-# and NDK hold many libraries for the Android devices the app runs on.
+# and NDK hold many libraries for the Android devices the app runs on. A few
+# executables in the NDK are for Android devices too (aarch64, riscv64).
 scan_executables() {
     perl -e '
         use strict; use warnings; use File::Find;
         my ($native, @dirs) = @ARGV;
-        my %names = (0x3e => "x86_64", 0xb7 => "aarch64", 0x03 => "x86", 0x28 => "arm");
+        my %names = (0x3e => "x86_64", 0xb7 => "aarch64", 0x03 => "x86", 0x28 => "arm", 0xf3 => "riscv64");
         my %compatible = (x86_64 => ["x86_64", "x86"], aarch64 => ["aarch64", "arm"]);
         my %ok = map { $_ => 1 } @{ $compatible{$native} };
         print "| Directory | Executables | By architecture | Not native |\n| --- | --- | --- | --- |\n";
@@ -278,7 +279,7 @@ cmd_binaries() {
     echo "| --- | --- | --- | --- | --- |"
     rows runtime "Dart VM" "$dart_sdk/bin/dart"
     OPTIONAL=1 rows runtime "Dart AOT runtime" "$dart_sdk/bin/dartaotruntime"
-    OPTIONAL=1 rows runtime "Dart gen_snapshot (dart compile)" "$dart_sdk"/bin/utils/gen_snapshot*
+    OPTIONAL=1 rows runtime "Dart gen_snapshot (dart compile)" "$dart_sdk/bin/utils/gen_snapshot"
     rows runtime "flutter_tester" "$engine"/linux-*/flutter_tester
     rows runtime "impellerc (shader compiler)" "$engine"/linux-*/impellerc
     rows runtime "font-subset (icon tree shaking)" "$engine"/linux-*/font-subset
@@ -319,19 +320,40 @@ apt_install() {
 
 # traced NAME OUT COMMAND... : runs COMMAND under strace, recording every
 # execve. Output goes to OUT/build-NAME.log, the exit status to OUT/NAME.status.
+#
+# The build runs as users run it, daemons and all. strace -f waits for every
+# process it traces, so once the build has finished the daemons it left
+# running are stopped.
 traced() {
-    local name="$1" out="$2" status
+    local name="$1" out="$2" status waited=0
     shift 2
     echo "+ $*"
-    set +e
-    # Gradle and Kotlin daemons are off (see fresh_caches), so strace returns
-    # when the build does. The timeout is a safety net.
-    timeout --kill-after=60 60m strace -f -qq --seccomp-bpf -e trace=execve -e signal=none \
-        -o "$out/trace-$name.log" -- "$@" 2>&1 | tee "$out/build-$name.log"
-    status="${PIPESTATUS[0]}"
-    set -e
-    echo "$status" > "$out/$name.status"
+    : > "$out/$name.status"
+    {
+        strace -f -qq --seccomp-bpf -e trace=execve -e signal=none -o "$out/trace-$name.log" \
+            -- bash -c '"$@"; echo "$?" > "$0"' "$out/$name.status" "$@" 2>&1 | tee "$out/build-$name.log"
+    } &
+    local tracer=$!
+    while [ ! -s "$out/$name.status" ] && kill -0 "$tracer" 2> /dev/null && [ "$waited" -lt 3600 ]; do
+        sleep 5
+        waited=$((waited + 5))
+    done
+    stop_daemons
+    wait "$tracer" || true
+    [ -s "$out/$name.status" ] || echo 124 > "$out/$name.status"
+    status="$(cat "$out/$name.status")"
     echo "Exit status: $status"
+}
+
+# Stops the Java processes a build leaves running: the Gradle daemon and the
+# Kotlin compile daemon. (The image has no pkill.)
+stop_daemons() {
+    local proc
+    for proc in /proc/[0-9]*; do
+        if [ "$(cat "$proc/comm" 2> /dev/null)" = java ]; then
+            kill "${proc#/proc/}" 2> /dev/null || true
+        fi
+    done
 }
 
 # Summarizes strace logs: every program executed, its architecture, and the
@@ -389,16 +411,12 @@ trace_report() {
     echo "$foreign_ran" > "$out/foreign_ran.txt"
 }
 
-# Empty pub and Gradle caches, with no daemons left running after a build.
+# Empty pub and Gradle caches
 fresh_caches() {
     local work="$1"
     export PUB_CACHE="$work/pub-cache" GRADLE_USER_HOME="$work/gradle"
     rm -rf "$PUB_CACHE" "$GRADLE_USER_HOME"
     mkdir -p "$PUB_CACHE" "$GRADLE_USER_HOME"
-    cat > "$GRADLE_USER_HOME/gradle.properties" <<'EOF'
-org.gradle.daemon=false
-kotlin.compiler.execution.strategy=in-process
-EOF
 }
 
 # zip_has FILE ENTRY... : prints the entries missing from the zip file

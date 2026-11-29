@@ -37,6 +37,11 @@ on:
 permissions:
   contents: read
 
+# "shell: bash" adds pipefail, so a check piped into tee still fails the step
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -176,12 +181,19 @@ jobs:
           docker run --rm -v "$PWD/src:/src" -w /src "$PUBLISHED_IMAGE" \
             flutter create --no-pub --platforms android --org dev.audit app
 
+      # The first builds download everything and are retried: Maven Central
+      # sometimes answers GitHub's runners with HTTP 429
       - name: "docker run: build with named volumes"
         run: |
           sudo cp -a src/app docker-app
-          docker run --rm -v "$PWD/docker-app:/app" -w /app \
-            -v flutter-pub-cache:/root/.pub-cache -v flutter-gradle:/root/.gradle \
-            "$PUBLISHED_IMAGE" flutter build apk --release
+          for attempt in 1 2 3; do
+            docker run --rm -v "$PWD/docker-app:/app" -w /app \
+              -v flutter-pub-cache:/root/.pub-cache -v flutter-gradle:/root/.gradle \
+              "$PUBLISHED_IMAGE" flutter build apk --release && exit 0
+            echo "::warning::Build attempt $attempt failed"
+            sleep 60
+          done
+          exit 1
 
       - name: "docker run: build again from a fresh checkout, no network"
         run: |
@@ -196,9 +208,14 @@ jobs:
       - name: "GitLab CI layout: build with caches in the project directory"
         run: |
           sudo cp -a src/app gitlab-1
-          docker run --rm -v "$PWD/gitlab-1:/builds/group/app" -w /builds/group/app \
-            -e PUB_CACHE=/builds/group/app/.pub-cache -e GRADLE_USER_HOME=/builds/group/app/.gradle \
-            "$PUBLISHED_IMAGE" bash -euo pipefail -c 'flutter pub get && flutter analyze && flutter build apk --release'
+          for attempt in 1 2 3; do
+            docker run --rm -v "$PWD/gitlab-1:/builds/group/app" -w /builds/group/app \
+              -e PUB_CACHE=/builds/group/app/.pub-cache -e GRADLE_USER_HOME=/builds/group/app/.gradle \
+              "$PUBLISHED_IMAGE" bash -euo pipefail -c 'flutter pub get && flutter analyze && flutter build apk --release' && exit 0
+            echo "::warning::Build attempt $attempt failed"
+            sleep 60
+          done
+          exit 1
 
       - name: "GitLab CI layout: restore only the cached paths, build with no network"
         run: |
@@ -273,7 +290,7 @@ jobs:
       - name: Build, and check nothing was downloaded
         working-directory: app
         run: |
-          list() { find /root/.pub-cache/hosted /root/.gradle/caches/modules-2/files-2.1 /root/.gradle/wrapper/dists -type f 2>/dev/null | sort; }
+          list() { { find /root/.pub-cache/hosted /root/.gradle/caches/modules-2/files-2.1 /root/.gradle/wrapper/dists -type f 2>/dev/null || true; } | sort; }
           list > /tmp/before
           echo "Cached files: $(wc -l < /tmp/before)"
           flutter build apk --release

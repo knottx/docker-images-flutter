@@ -36,6 +36,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}-${{ inputs.revision }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# "shell: bash" adds pipefail, so a check piped into tee still fails the step
+defaults:
+  run:
+    shell: bash
+
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/flutter
   # Only main publishes images. Pull requests and other branches build and test without pushing.
@@ -158,14 +163,15 @@ jobs:
       # Both steps share the project and the pub cache. The project's
       # .dart_tool/package_config.json points into the pub cache, so a fresh
       # cache in the second container would break the build.
-      - name: "Smoke test: create an app and run flutter test"
+      - name: "Smoke test: create an app, run flutter test and build for the web"
         run: |
           mkdir -p "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/pub-cache"
           docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -v "$RUNNER_TEMP/pub-cache:/root/.pub-cache" \
             -w /smoke "$TEST_IMAGE" bash -euo pipefail -c '
-              flutter create --platforms android app
+              flutter create --platforms android,web app
               cd app
               flutter test
+              flutter build web
             '
 
       # amd64 only: on arm64 the Android build tools can't run (see the
