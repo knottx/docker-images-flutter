@@ -11,3 +11,8 @@ updates:
     directory: /sdk
     schedule:
       interval: weekly
+    # Digest updates only. JDK 17 is the Android Gradle plugin's default, and
+    # older Gradle versions can't run on newer JDKs, so don't propose new majors.
+    ignore:
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]

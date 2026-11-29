@@ -130,20 +130,26 @@ jobs:
           tags: ${{ env.TEST_IMAGE }}
           load: true
 
+      # Both steps share the project and the pub cache. The project's
+      # .dart_tool/package_config.json points into the pub cache, so a fresh
+      # cache in the second container would break the build.
       - name: "Smoke test: create an app and run flutter test"
         run: |
-          mkdir -p "$RUNNER_TEMP/smoke"
-          docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -w /smoke "$TEST_IMAGE" bash -euo pipefail -c '
-            flutter create --platforms android app
-            cd app
-            flutter test
-          '
+          mkdir -p "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/pub-cache"
+          docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -v "$RUNNER_TEMP/pub-cache:/root/.pub-cache" \
+            -w /smoke "$TEST_IMAGE" bash -euo pipefail -c '
+              flutter create --platforms android app
+              cd app
+              flutter test
+            '
 
-      # Required on amd64. On arm64 it's informational for now: Google ships
-      # some Linux Android build tools (aapt2, the NDK) for x86_64 only.
+      # Required on amd64. Informational on arm64 until it's shown to pass:
+      # Google ships some Linux Android build tools for x86_64 only.
       - name: "Smoke test: build a debug APK"
         continue-on-error: ${{ matrix.arch == 'arm64' }}
-        run: docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -w /smoke/app "$TEST_IMAGE" flutter build apk --debug
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -v "$RUNNER_TEMP/pub-cache:/root/.pub-cache" \
+            -w /smoke/app "$TEST_IMAGE" flutter build apk --debug
 
       - name: Log in to GitHub Container Registry
         if: env.PUSH == 'true'
