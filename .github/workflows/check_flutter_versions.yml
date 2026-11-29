@@ -1,0 +1,35 @@
+name: Check Flutter versions
+
+on:
+  schedule:
+    - cron: "0 */2 * * *" # every 2 hours
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # curl, jq and yq are preinstalled on GitHub-hosted Ubuntu runners
+      - name: Update flutter-versions.yml
+        run: scripts/update_flutter_versions.sh
+
+      # Opens a PR only when flutter-versions.yml changed, and updates it on later runs
+      - name: Open pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: chore/update-flutter-versions
+          delete-branch: true
+          commit-message: "chore: update Flutter versions"
+          title: "chore: update Flutter versions"
+          body: |
+            Updates `flutter-versions.yml` to the current Flutter releases.
+            Merging this builds and publishes the new images.
