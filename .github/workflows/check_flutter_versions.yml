@@ -13,12 +13,53 @@ concurrency:
 permissions:
   contents: write
   pull-requests: write
+  actions: write # starts Build images when a channel version isn't published
+  packages: read
 
 jobs:
   update:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      # Normally every version on main is published by the Build images run its
+      # merge started. If that run failed or was cancelled, start a new one, which
+      # builds only what's missing. Runs before the update below so it checks the
+      # versions on main, not the new ones (their PR publishes them when merged).
+      # Fails without starting anything when GHCR can't be checked.
+      - name: Publish versions that are missing
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/flutter
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          yq --output-format=json flutter-versions.yml > "$RUNNER_TEMP/versions.json"
+          missing="$(VERSIONS="$RUNNER_TEMP/versions.json" python3 scripts/images.py missing)"
+          if [ -z "$missing" ]; then
+            echo "Every channel version is published"
+            exit 0
+          fi
+          echo "Not published: $missing"
+
+          runs="$(gh run list --workflow build.yml --branch "$DEFAULT_BRANCH" --limit 20 \
+            --json status,conclusion,createdAt)"
+          if jq --exit-status 'any(.[]; .status != "completed")' <<<"$runs" > /dev/null; then
+            echo "A Build images run is already in progress"
+            exit 0
+          fi
+          # Retry a failed build at most once a day, so a broken release doesn't
+          # rebuild every hour. A maintainer can still start one by hand.
+          if jq --exit-status '
+              [.[] | select(.conclusion == "failure")]
+              | any(.[]; (.createdAt | fromdateiso8601) > (now - 86400))
+            ' <<<"$runs" > /dev/null; then
+            echo "::warning::Not retrying: a Build images run failed in the last 24 hours. Check it, then run Build images by hand."
+            exit 0
+          fi
+
+          gh workflow run build.yml --ref "$DEFAULT_BRANCH"
+          echo "::notice::Started Build images to publish $missing"
 
       # curl, jq and yq are preinstalled on GitHub-hosted Ubuntu runners
       - name: Update flutter-versions.yml

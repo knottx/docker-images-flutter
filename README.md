@@ -47,11 +47,14 @@ test:
 
 ## Tags
 
-| Tag                | Flutter                           |
-| ------------------ | --------------------------------- |
-| `stable`, `latest` | Current stable release            |
-| `beta`             | Current beta release              |
-| `<version>`        | That exact release, e.g. `3.50.1` |
+| Tag                | Flutter                                                     |
+| ------------------ | ----------------------------------------------------------- |
+| `stable`, `latest` | Current stable release                                      |
+| `beta`             | Current beta release                                        |
+| `<version>`        | That exact release, e.g. `3.50.1`. Never changes.           |
+| `<version>-r<N>`   | A rebuild of that release with base image or security fixes |
+
+`stable`, `latest` and `beta` always point at the newest rebuild.
 
 All tags: [GHCR](https://github.com/knottx/docker-images-flutter/pkgs/container/flutter) · [Docker Hub](https://hub.docker.com/r/knottx/flutter/tags)
 

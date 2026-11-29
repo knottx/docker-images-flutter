@@ -1,8 +1,7 @@
 name: Clean up untagged images
 
 # Deletes untagged versions of ghcr.io/<owner>/flutter, such as the per-arch
-# images left behind when a build fails before the merge job tags them, or old
-# images whose tags moved to a rebuild.
+# images left behind when a build fails before the publish job tags them.
 #
 # Tagged images are never selected. Since v3.1.0 the action also keeps the
 # children of every tagged multi-arch index (the amd64/arm64 images and their

@@ -9,3 +9,6 @@
 # Local environment files (e.g. a registry token for pushing by hand)
 .env
 .env.*
+
+# Python
+__pycache__/
