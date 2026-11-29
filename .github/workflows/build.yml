@@ -16,15 +16,22 @@ on:
     inputs:
       version:
         description: >-
-          Build only this Flutter release (e.g. 3.38.5) instead of flutter-versions.yml.
-          Only its version tag is pushed; stable, beta and latest don't move.
+          Flutter release to build (e.g. 3.38.5). Empty: the versions in flutter-versions.yml.
         required: false
         type: string
+      revision:
+        description: >-
+          Build a new revision (<version>-r2, -r3, ...) of a published release, e.g. after a
+          base image or security update. Off: only build releases that aren't published yet.
+        required: false
+        type: boolean
+        default: false
 
-# A manual build of one version gets its own group so it doesn't cancel a
-# pending build of flutter-versions.yml, or the other way round.
+# Each set of inputs gets its own group, so a manual build doesn't cancel a
+# pending build of flutter-versions.yml, or the other way round. The publish
+# job has its own group that makes all publishing one run at a time.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}-${{ inputs.revision }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -33,55 +40,51 @@ env:
   PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
 jobs:
+  # Picks the images to build. Published releases are skipped, since their
+  # version tags never change, unless a revision is requested. Pull requests
+  # that change more than flutter-versions.yml build every version, so the
+  # change is tested, but never push. See scripts/images.py for the tags.
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       images: ${{ steps.plan.outputs.images }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A pull request's merge commit and its base, to see what changed
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
-      # One image per distinct version, tagged with the version (with "+"
-      # replaced, since Docker tags can't contain it), its channels, and
-      # "latest" for stable. A manual version input gets its version tag only.
-      # yq and jq are preinstalled on the runner.
+      # yq is preinstalled on the runner
       - name: Plan images
         id: plan
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            # A version number only, so a channel name like "stable" can't be used to move a channel tag
-            if ! [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]]; then
-              echo "::error::'$INPUT_VERSION' isn't a Flutter release version such as 3.38.5"
-              exit 1
+          yq --output-format=json flutter-versions.yml > "$RUNNER_TEMP/versions.json"
+          export VERSIONS="$RUNNER_TEMP/versions.json"
+
+          export BUILD_ALL=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            other_changes="$(git diff --name-only HEAD^1 HEAD -- . ':!flutter-versions.yml')"
+            if [ -n "$other_changes" ]; then
+              BUILD_ALL=true
             fi
-            images="$(jq --null-input --compact-output --arg v "$INPUT_VERSION" \
-              '[{version: $v, tags: ("type=raw,value=" + ($v | gsub("\\+"; "-")))}]')"
-            echo "images=$images" >> "$GITHUB_OUTPUT"
-            exit 0
           fi
 
-          images="$(yq --output-format=json flutter-versions.yml | jq --compact-output '
-            to_entries
-            | group_by(.value | tostring)
-            | map({
-                version: (.[0].value | tostring),
-                tags: (
-                  [(.[0].value | tostring | gsub("\\+"; "-"))]
-                  + map(.key)
-                  + (if any(.[]; .key == "stable") then ["latest"] else [] end)
-                  | map("type=raw,value=" + .)
-                  | join("\n")
-                )
-              })
-          ')"
-          echo "images=$images" >> "$GITHUB_OUTPUT"
+          python3 scripts/images.py plan --output "$RUNNER_TEMP/images.json"
+          echo "images=$(cat "$RUNNER_TEMP/images.json")" >> "$GITHUB_OUTPUT"
 
   # Builds each version on a native runner per architecture, tests it, and on
-  # main pushes it untagged. The merge job below adds the tags.
+  # main pushes it untagged. The publish job below adds the tags.
   build:
     needs: plan
-    name: flutter ${{ matrix.image.version }} (${{ matrix.arch }})
+    if: needs.plan.outputs.images != '[]'
+    name: flutter ${{ matrix.image.tag }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -112,9 +115,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          tags: ${{ matrix.image.tags }}
+          tags: type=raw,value=${{ matrix.image.tag }}
           flavor: latest=false
+          # The version label names the image's immutable tag. The publish job
+          # reads it to keep rolling tags from moving to an older image.
           labels: |
+            org.opencontainers.image.version=${{ matrix.image.tag }}
             org.opencontainers.image.title=Flutter ${{ matrix.image.version }}
             org.opencontainers.image.description=Flutter SDK ${{ matrix.image.version }} with the Android SDK
 
@@ -185,27 +191,39 @@ jobs:
         if: env.PUSH == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ matrix.image.version }}-${{ matrix.arch }}
+          name: digests-${{ matrix.image.tag }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
-  # Points the version and channel tags at both architectures at once.
+  # Publishes the images built above under their immutable tags, points the
+  # rolling tags (beta, stable, latest) at the newest revision of each
+  # channel's version, and copies all of them to Docker Hub. See
+  # scripts/images.py.
   #
-  # One job tags the versions one after another, the one tagged "latest" last,
-  # because GHCR's package page shows the most recently published image as the
-  # package's "Latest". A version missing an architecture is skipped and fails
-  # the job, but doesn't stop the other versions from being tagged.
-  merge:
+  # Runs even when nothing was built, so a normal run also repairs rolling tags
+  # and the mirror. Safe to re-run: published version tags are never
+  # overwritten. One publish job runs at a time across all runs. If another run
+  # queues behind a waiting one, GitHub cancels the waiting one; it's
+  # re-runnable, and the scheduled check in check_flutter_versions.yml starts a
+  # build for any channel version that's still missing.
+  publish:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-    name: tag images
+    name: publish images
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       packages: write
+    concurrency:
+      group: ${{ github.workflow }}-publish
+      cancel-in-progress: false
     steps:
-      # Each artifact lands in its own folder: digests/digests-<version>-<arch>/<digest>
+      - uses: actions/checkout@v7
+
+      # Each artifact lands in its own folder: digests/digests-<tag>-<arch>/<digest>
       - name: Download digests
+        if: needs.build.result != 'skipped'
         uses: actions/download-artifact@v8
         with:
           pattern: digests-*
@@ -229,52 +247,36 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create multi-arch tags
+      - name: Publish
         env:
           IMAGES: ${{ needs.plan.outputs.images }}
           DIGESTS: ${{ runner.temp }}/digests
-          # Empty when Docker Hub isn't set up, so only GHCR is tagged
-          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_USERNAME != '' && format('docker.io/{0}/flutter', vars.DOCKERHUB_USERNAME) || '' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Empty when Docker Hub isn't set up, so only GHCR is published
+          MIRROR: ${{ vars.DOCKERHUB_USERNAME != '' && format('docker.io/{0}/flutter', vars.DOCKERHUB_USERNAME) || '' }}
+          MIRROR_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          MIRROR_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          shopt -s nullglob
-          failed=0
-          # sort_by puts false before true, so the image tagged latest comes last
-          while read -r image; do
-            version="$(jq -r .version <<<"$image")"
-            tags=()
-            while IFS= read -r tag; do tags+=("$tag"); done \
-              < <(jq -r '.tags | split("\n")[] | sub("^type=raw,value="; "")' <<<"$image")
-            digests=("$DIGESTS"/digests-"$version"-*/*)
-
-            # Only tag when both architectures built and passed their tests
-            if [ "${#digests[@]}" -ne 2 ]; then
-              echo "::error::Expected 2 digests (amd64, arm64) for $version, found ${#digests[@]}. Not tagging it."
-              failed=1
-              continue
-            fi
-
-            args=()
-            # imagetools copies the GHCR images to Docker Hub, so nothing is rebuilt
-            for tag in "${tags[@]}"; do
-              args+=(--tag "$IMAGE:$tag")
-              if [ -n "$DOCKERHUB_IMAGE" ]; then args+=(--tag "$DOCKERHUB_IMAGE:$tag"); fi
-            done
-            for digest in "${digests[@]}"; do args+=("$IMAGE@sha256:$(basename "$digest")"); done
-
-            echo "::group::$version -> ${tags[*]}"
-            docker buildx imagetools create "${args[@]}"
-            docker buildx imagetools inspect "$IMAGE:${tags[0]}"
-            echo "::endgroup::"
-          done < <(jq -c 'sort_by(.tags | test("value=latest(\n|$)")) | .[]' <<<"$IMAGES")
-          exit "$failed"
+          # Rolling tags follow flutter-versions.yml as it is on the default
+          # branch now, which may be newer than the commit this run built
+          git fetch --depth=1 origin "$DEFAULT_BRANCH"
+          git show FETCH_HEAD:flutter-versions.yml > "$RUNNER_TEMP/flutter-versions.yml"
+          yq --output-format=json "$RUNNER_TEMP/flutter-versions.yml" > "$RUNNER_TEMP/versions.json"
+          VERSIONS="$RUNNER_TEMP/versions.json" python3 scripts/images.py publish
 
   # Merges the Check Flutter versions PR once every build and test above passed.
   # Uses BOT_TOKEN (a personal access token) because a merge made with
   # GITHUB_TOKEN wouldn't trigger this workflow on main, so nothing would be published.
+  # Also merges when there was nothing to build, e.g. when beta moved to a
+  # release that's already published.
   automerge:
-    needs: build
+    needs: [plan, build]
     if: >-
-      github.event_name == 'pull_request'
+      !cancelled()
+      && needs.plan.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+      && github.event_name == 'pull_request'
       && github.head_ref == 'chore/update-flutter-versions'
       && github.event.pull_request.head.repo.full_name == github.repository
     name: auto-merge version update
