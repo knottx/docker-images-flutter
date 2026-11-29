@@ -1,0 +1,42 @@
+name: Clean up untagged images
+
+# Deletes untagged versions of ghcr.io/<owner>/flutter, such as the per-arch
+# images left behind when a build fails before the merge job tags them, or old
+# images whose tags moved to a rebuild.
+#
+# Tagged images are never selected. Since v3.1.0 the action also keeps the
+# children of every tagged multi-arch index (the amd64/arm64 images and their
+# attestations), which GHCR lists as untagged; deleting those would break the tag.
+#
+# Manual runs default to a dry run that only logs what would be deleted.
+on:
+  schedule:
+    - cron: "37 3 * * 0" # Sundays 03:37 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only log what would be deleted
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      # Pinned to a commit because this action can delete packages
+      - uses: snok/container-retention-policy@d3bdcf5ce9b05f685154e4a16c39233b245e3d53 # v3.1.0
+        with:
+          account: user
+          # Works because this repo has the Admin role on the package. With
+          # GITHUB_TOKEN, image-names must be exact names (no wildcards).
+          token: ${{ secrets.GITHUB_TOKEN }}
+          image-names: flutter
+          tag-selection: untagged
+          # Long enough that a build in progress never loses an image it
+          # hasn't tagged yet, and anyone pinned to an old digest has time to move.
+          cut-off: 2w
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
