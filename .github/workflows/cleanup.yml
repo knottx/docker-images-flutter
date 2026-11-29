@@ -18,6 +18,12 @@ on:
         description: Only log what would be deleted
         type: boolean
         default: true
+      cut_off:
+        description: >-
+          Only delete untagged images older than this, e.g. 1h, 3d or 2w.
+          Run a short one only while no Build images run is in progress.
+        type: string
+        default: 2w
 
 permissions: {}
 
@@ -36,7 +42,8 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           image-names: flutter
           tag-selection: untagged
-          # Long enough that a build in progress never loses an image it
-          # hasn't tagged yet, and anyone pinned to an old digest has time to move.
-          cut-off: 2w
+          # 2 weeks by default: long enough that a build in progress never loses
+          # an image it hasn't tagged yet, and anyone pinned to an old digest has
+          # time to move. Scheduled runs have no inputs, so they always use 2w.
+          cut-off: ${{ inputs.cut_off || '2w' }}
           dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

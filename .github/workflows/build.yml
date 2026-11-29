@@ -190,44 +190,26 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Points the version and channel tags at both architectures at once. Runs per
-  # version, so a failure in one version doesn't block publishing the others.
+  # Points the version and channel tags at both architectures at once.
+  #
+  # One job tags the versions one after another, the one tagged "latest" last,
+  # because GHCR's package page shows the most recently published image as the
+  # package's "Latest". A version missing an architecture is skipped and fails
+  # the job, but doesn't stop the other versions from being tagged.
   merge:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-    name: tag flutter ${{ matrix.image.version }}
+    name: tag images
     runs-on: ubuntu-latest
     permissions:
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ${{ fromJSON(needs.plan.outputs.images) }}
     steps:
+      # Each artifact lands in its own folder: digests/digests-<version>-<arch>/<digest>
       - name: Download digests
         uses: actions/download-artifact@v8
         with:
-          pattern: digests-${{ matrix.image.version }}-*
+          pattern: digests-*
           path: ${{ runner.temp }}/digests
-          merge-multiple: true
-
-      # Only tag when both architectures built and passed their tests
-      - name: Check both architectures were pushed
-        working-directory: ${{ runner.temp }}/digests
-        run: |
-          count="$(ls | wc -l)"
-          if [ "$count" -ne 2 ]; then
-            echo "::error::Expected 2 digests (amd64, arm64) for ${{ matrix.image.version }}, found $count"
-            exit 1
-          fi
-
-      - name: Image tags
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE }}
-          tags: ${{ matrix.image.tags }}
-          flavor: latest=false
 
       - uses: docker/setup-buildx-action@v4
 
@@ -239,18 +221,37 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch tags
-        working-directory: ${{ runner.temp }}/digests
         env:
-          META_JSON: ${{ steps.meta.outputs.json }}
+          IMAGES: ${{ needs.plan.outputs.images }}
+          DIGESTS: ${{ runner.temp }}/digests
         run: |
-          docker buildx imagetools create \
-            $(jq --raw-output '.tags | map("--tag " + .) | join(" ")' <<<"$META_JSON") \
-            $(printf "$IMAGE@sha256:%s " *)
+          shopt -s nullglob
+          failed=0
+          # sort_by puts false before true, so the image tagged latest comes last
+          while read -r image; do
+            version="$(jq -r .version <<<"$image")"
+            tags=()
+            while IFS= read -r tag; do tags+=("$tag"); done \
+              < <(jq -r '.tags | split("\n")[] | sub("^type=raw,value="; "")' <<<"$image")
+            digests=("$DIGESTS"/digests-"$version"-*/*)
 
-      - name: Inspect
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+            # Only tag when both architectures built and passed their tests
+            if [ "${#digests[@]}" -ne 2 ]; then
+              echo "::error::Expected 2 digests (amd64, arm64) for $version, found ${#digests[@]}. Not tagging it."
+              failed=1
+              continue
+            fi
+
+            args=()
+            for tag in "${tags[@]}"; do args+=(--tag "$IMAGE:$tag"); done
+            for digest in "${digests[@]}"; do args+=("$IMAGE@sha256:$(basename "$digest")"); done
+
+            echo "::group::$version -> ${tags[*]}"
+            docker buildx imagetools create "${args[@]}"
+            docker buildx imagetools inspect "$IMAGE:${tags[0]}"
+            echo "::endgroup::"
+          done < <(jq -c 'sort_by(.tags | test("value=latest(\n|$)")) | .[]' <<<"$IMAGES")
+          exit "$failed"
 
   # Merges the Check Flutter versions PR once every build and test above passed.
   # Uses BOT_TOKEN (a personal access token) because a merge made with
