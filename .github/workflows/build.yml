@@ -88,7 +88,7 @@ jobs:
 
       # Build amd64 first and load it into Docker so it can be tested
       - name: Build (amd64, for testing)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: sdk
           platforms: linux/amd64
@@ -117,7 +117,7 @@ jobs:
       # Reuses the cached amd64 layers from the step above and adds arm64.
       # Pull requests run this too, to check that arm64 still builds.
       - name: Build (amd64 + arm64) and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: sdk
           platforms: linux/amd64,linux/arm64
