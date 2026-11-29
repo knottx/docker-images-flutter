@@ -6,11 +6,13 @@ on:
     paths:
       - flutter-versions.yml
       - sdk/**
+      - scripts/android-audit.sh
       - .github/workflows/build.yml
   pull_request:
     paths:
       - flutter-versions.yml
       - sdk/**
+      - scripts/android-audit.sh
       - .github/workflows/build.yml
   workflow_dispatch:
     inputs:
@@ -98,9 +100,15 @@ jobs:
           - arch: amd64
             runner: ubuntu-24.04
             platform: linux/amd64
+            # Every tool in the image must be native
+            require: all
           - arch: arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
+            # Flutter, Dart and the JDK must be native. Google's Android build
+            # tools are x86_64 only, so Android builds aren't tested on arm64.
+            # See docs/architecture.md and android_audit.yml.
+            require: runtime
     env:
       TEST_IMAGE: flutter-test:${{ matrix.arch }}
     steps:
@@ -109,6 +117,10 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - uses: actions/checkout@v7
+
+      # So a test can't pass by running a foreign binary under emulation
+      - name: Turn off emulation on the runner
+        run: sudo scripts/android-audit.sh emulation --disable
 
       - name: Image labels
         id: meta
@@ -136,6 +148,13 @@ jobs:
           tags: ${{ env.TEST_IMAGE }}
           load: true
 
+      - name: "Check: tool architectures"
+        env:
+          REQUIRE: ${{ matrix.require }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/scripts:/audit:ro" "$TEST_IMAGE" \
+            /audit/android-audit.sh binaries --require "$REQUIRE" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # Both steps share the project and the pub cache. The project's
       # .dart_tool/package_config.json points into the pub cache, so a fresh
       # cache in the second container would break the build.
@@ -149,13 +168,13 @@ jobs:
               flutter test
             '
 
-      # Required on amd64. Informational on arm64 until it's shown to pass:
-      # Google ships some Linux Android build tools for x86_64 only.
-      - name: "Smoke test: build a debug APK"
-        continue-on-error: ${{ matrix.arch == 'arm64' }}
+      # amd64 only: on arm64 the Android build tools can't run (see the
+      # architecture check above). A release build also runs gen_snapshot.
+      - name: "Smoke test: build a release APK"
+        if: matrix.arch == 'amd64'
         run: |
           docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -v "$RUNNER_TEMP/pub-cache:/root/.pub-cache" \
-            -w /smoke/app "$TEST_IMAGE" flutter build apk --debug
+            -w /smoke/app "$TEST_IMAGE" flutter build apk --release
 
       - name: Log in to GitHub Container Registry
         if: env.PUSH == 'true'

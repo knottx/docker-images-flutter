@@ -1,0 +1,301 @@
+name: Android build audit
+
+# Checks, on native amd64 and arm64 runners with no emulation, which Android
+# builds the image can run, and tests the caching examples in the README.
+# Results: each run's summary page. Findings: docs/architecture.md.
+#
+# The image is built from this commit without a layer cache, and every build
+# starts with empty pub and Gradle caches, so nothing passes because of
+# something left over.
+#
+# The arm64 job fails if arm64 Android builds start to pass. That isn't a
+# regression: it means docs/architecture.md and the README are out of date
+# and arm64 can be switched to `android: supported` below.
+
+on:
+  pull_request:
+    paths:
+      - sdk/**
+      - scripts/android-audit.sh
+      - .github/workflows/android_audit.yml
+  push:
+    branches: [main]
+    paths:
+      - sdk/**
+      - scripts/android-audit.sh
+      - .github/workflows/android_audit.yml
+  schedule:
+    # Mondays: catches new Android Gradle plugin, NDK and Flutter releases
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Flutter release to audit (e.g. 3.50.1). Empty for the stable version in flutter-versions.yml.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The published image, for the caching examples
+  PUBLISHED_IMAGE: ghcr.io/${{ github.repository_owner }}/flutter:stable
+
+jobs:
+  audit:
+    name: Android builds (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            android: supported
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            # Google ships aapt2, the NDK, CMake and adb for Linux x86_64 only,
+            # and Flutter ships gen_snapshot for Android for Linux x86_64 only
+            android: unsupported
+    env:
+      IMAGE: flutter-audit:${{ matrix.arch }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      # Without an emulator, a binary for another architecture fails with
+      # "Exec format error" instead of quietly running emulated
+      - name: Turn off emulation on the runner
+        run: sudo scripts/android-audit.sh emulation --disable | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Flutter version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: echo "version=${INPUT_VERSION:-$(yq '.stable' flutter-versions.yml)}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: sdk
+          platforms: ${{ matrix.platform }}
+          build-args: FLUTTER_VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ env.IMAGE }}
+          load: true
+          no-cache: true
+
+      - name: Architecture of each tool in the image
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/scripts:/audit:ro" "$IMAGE" \
+            /audit/android-audit.sh binaries --require runtime | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: "Build: release APK and app bundle with plugins, empty caches"
+        run: |
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/work"
+          docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$GITHUB_WORKSPACE/scripts:/audit:ro" -v "$RUNNER_TEMP/out:/out" -v "$RUNNER_TEMP/work:/work" \
+            "$IMAGE" /audit/android-audit.sh e2e /out /work
+          cat "$RUNNER_TEMP/out/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Ubuntu publishes aapt2 for arm64. Shows how far a build gets with it.
+      - name: "Probe: Ubuntu's arm64 aapt2"
+        if: matrix.arch == 'arm64'
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe" "$RUNNER_TEMP/probe-work"
+          docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$GITHUB_WORKSPACE/scripts:/audit:ro" -v "$RUNNER_TEMP/probe:/out" -v "$RUNNER_TEMP/probe-work:/work" \
+            "$IMAGE" /audit/android-audit.sh aapt2-probe /out /work
+          cat "$RUNNER_TEMP/probe/probe.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare with what's documented
+        env:
+          EXPECTED: ${{ matrix.android }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/out/results.env"
+          passed=false
+          if [ "$APK_STATUS" = 0 ] && [ "$AAB_STATUS" = 0 ] && [ "$FOREIGN_RAN" = 0 ] && [ -z "$ENOEXEC" ]; then
+            passed=true
+          fi
+          if [ "$EXPECTED" = supported ]; then
+            if $passed; then
+              echo "::notice::$ARCH: release APK and app bundle built natively, no foreign binaries ran"
+            else
+              echo "::error::$ARCH: Android release builds should pass natively. APK: $APK_STATUS, app bundle: $AAB_STATUS, foreign programs that ran: $FOREIGN_RAN, failed to run: ${ENOEXEC:-none}"
+              exit 1
+            fi
+          elif $passed; then
+            echo "::error::$ARCH: Android release builds now pass natively with no emulation. Update docs/architecture.md and the README, and set android: supported for $ARCH in this workflow."
+            exit 1
+          elif [ -n "$ENOEXEC" ]; then
+            echo "::notice::$ARCH: Android release builds fail, as documented, because these tools are x86_64 only: $ENOEXEC"
+          else
+            echo "::error::$ARCH: Android release builds failed, but not because of x86_64-only tools. See the build logs."
+            exit 1
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-audit-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/out
+            ${{ runner.temp }}/probe
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The Docker and GitLab CI caching examples in the README, against the
+  # published image. The second build of each runs with no network, so it
+  # passes only if the caches hold everything it needs.
+  cache-docker:
+    name: "Caching: docker run and GitLab CI layout"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Pull the image
+        run: docker pull "$PUBLISHED_IMAGE"
+
+      - name: Create a project
+        run: |
+          mkdir -p src
+          docker run --rm -v "$PWD/src:/src" -w /src "$PUBLISHED_IMAGE" \
+            flutter create --no-pub --platforms android --org dev.audit app
+
+      - name: "docker run: build with named volumes"
+        run: |
+          sudo cp -a src/app docker-app
+          docker run --rm -v "$PWD/docker-app:/app" -w /app \
+            -v flutter-pub-cache:/root/.pub-cache -v flutter-gradle:/root/.gradle \
+            "$PUBLISHED_IMAGE" flutter build apk --release
+
+      - name: "docker run: build again from a fresh checkout, no network"
+        run: |
+          sudo rm -rf docker-app && sudo cp -a src/app docker-app
+          docker run --rm --network none -v "$PWD/docker-app:/app" -w /app \
+            -v flutter-pub-cache:/root/.pub-cache -v flutter-gradle:/root/.gradle \
+            "$PUBLISHED_IMAGE" bash -euo pipefail -c 'flutter pub get --offline && flutter build apk --release'
+          docker system df -v | grep -E 'VOLUME NAME|flutter-'
+
+      # GitLab only caches paths inside the project directory, and restores
+      # only those paths into a fresh checkout of the next job
+      - name: "GitLab CI layout: build with caches in the project directory"
+        run: |
+          sudo cp -a src/app gitlab-1
+          docker run --rm -v "$PWD/gitlab-1:/builds/group/app" -w /builds/group/app \
+            -e PUB_CACHE=/builds/group/app/.pub-cache -e GRADLE_USER_HOME=/builds/group/app/.gradle \
+            "$PUBLISHED_IMAGE" bash -euo pipefail -c 'flutter pub get && flutter analyze && flutter build apk --release'
+
+      - name: "GitLab CI layout: restore only the cached paths, build with no network"
+        run: |
+          sudo cp -a src/app gitlab-2
+          sudo mkdir -p gitlab-2/.gradle
+          sudo cp -a gitlab-1/.pub-cache gitlab-2/
+          sudo cp -a gitlab-1/.gradle/caches gitlab-1/.gradle/wrapper gitlab-2/.gradle/
+          sudo du -sh gitlab-2/.pub-cache gitlab-2/.gradle/caches gitlab-2/.gradle/wrapper
+          docker run --rm --network none -v "$PWD/gitlab-2:/builds/group/app" -w /builds/group/app \
+            -e PUB_CACHE=/builds/group/app/.pub-cache -e GRADLE_USER_HOME=/builds/group/app/.gradle \
+            "$PUBLISHED_IMAGE" bash -euo pipefail -c 'flutter pub get --offline && flutter analyze && flutter build apk --release'
+
+  # The GitHub Actions caching example in the README: the first job fills the
+  # cache, the second restores it and must build without downloading anything.
+  cache-github-save:
+    name: "Caching: GitHub Actions, first run"
+    runs-on: ubuntu-latest
+    container: ghcr.io/${{ github.repository_owner }}/flutter:stable
+    env:
+      PUB_CACHE: /root/.pub-cache
+      GRADLE_USER_HOME: /root/.gradle
+    steps:
+      - name: Default cache locations in a container job
+        run: |
+          echo "HOME=$HOME"
+          env -u PUB_CACHE -u GRADLE_USER_HOME java -XshowSettings:properties -version 2>&1 | grep 'user.home'
+          {
+            echo "### Default cache locations in a GitHub Actions container job"
+            echo
+            echo "- \`HOME\`: \`$HOME\`, so pub defaults to \`$HOME/.pub-cache\`"
+            echo "- Java \`user.home\`: \`$(java -XshowSettings:properties -version 2>&1 | sed -n 's/.*user.home = //p')\`, so Gradle defaults to that plus \`/.gradle\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - run: flutter create --no-pub --platforms android --org dev.audit app
+
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: |
+            /root/.pub-cache
+            /root/.gradle/caches
+            /root/.gradle/wrapper
+          key: android-audit-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check the cache started empty
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: exit 1
+
+      - working-directory: app
+        run: flutter build apk --release
+
+  cache-github-restore:
+    name: "Caching: GitHub Actions, second run"
+    needs: cache-github-save
+    runs-on: ubuntu-latest
+    container: ghcr.io/${{ github.repository_owner }}/flutter:stable
+    env:
+      PUB_CACHE: /root/.pub-cache
+      GRADLE_USER_HOME: /root/.gradle
+    steps:
+      - run: flutter create --no-pub --platforms android --org dev.audit app
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            /root/.pub-cache
+            /root/.gradle/caches
+            /root/.gradle/wrapper
+          key: android-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Build, and check nothing was downloaded
+        working-directory: app
+        run: |
+          list() { find /root/.pub-cache/hosted /root/.gradle/caches/modules-2/files-2.1 /root/.gradle/wrapper/dists -type f 2>/dev/null | sort; }
+          list > /tmp/before
+          echo "Cached files: $(wc -l < /tmp/before)"
+          flutter build apk --release
+          list > /tmp/after
+          downloaded="$(comm -13 /tmp/before /tmp/after)"
+          if [ -n "$downloaded" ]; then
+            echo "::error::The build downloaded files that weren't in the cache:"
+            echo "$downloaded"
+            exit 1
+          fi
+          echo "The build used only cached dependencies."
+
+  cache-github-cleanup:
+    name: "Caching: delete the test cache"
+    needs: [cache-github-save, cache-github-restore]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: android-audit-${{ github.run_id }}-${{ github.run_attempt }}
+        run: gh cache delete "$KEY" || true
