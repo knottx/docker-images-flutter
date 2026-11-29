@@ -1,0 +1,35 @@
+name: Docker Hub description
+
+# Copies README.md to the Docker Hub repository's overview page.
+# Skipped until the DOCKERHUB_USERNAME variable is set. DOCKERHUB_TOKEN must be
+# a personal access token with read/write/delete scope to update descriptions.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - .github/workflows/dockerhub_description.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: vars.DOCKERHUB_USERNAME != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Docker Hub description
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_USERNAME }}/flutter
+          # At most 100 bytes
+          short-description: Flutter SDK + Android SDK Docker image for CI/CD. Multi-arch, stable and beta.
+          readme-filepath: ./README.md
+          # Turns relative links such as LICENSE into links to this GitHub repo
+          enable-url-completion: true

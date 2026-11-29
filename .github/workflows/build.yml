@@ -220,10 +220,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Optional mirror on Docker Hub: set the DOCKERHUB_USERNAME variable and the
+      # DOCKERHUB_TOKEN secret (a personal access token with read/write access).
+      - name: Log in to Docker Hub
+        if: vars.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Create multi-arch tags
         env:
           IMAGES: ${{ needs.plan.outputs.images }}
           DIGESTS: ${{ runner.temp }}/digests
+          # Empty when Docker Hub isn't set up, so only GHCR is tagged
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_USERNAME != '' && format('docker.io/{0}/flutter', vars.DOCKERHUB_USERNAME) || '' }}
         run: |
           shopt -s nullglob
           failed=0
@@ -243,7 +254,11 @@ jobs:
             fi
 
             args=()
-            for tag in "${tags[@]}"; do args+=(--tag "$IMAGE:$tag"); done
+            # imagetools copies the GHCR images to Docker Hub, so nothing is rebuilt
+            for tag in "${tags[@]}"; do
+              args+=(--tag "$IMAGE:$tag")
+              if [ -n "$DOCKERHUB_IMAGE" ]; then args+=(--tag "$DOCKERHUB_IMAGE:$tag"); fi
+            done
             for digest in "${digests[@]}"; do args+=("$IMAGE@sha256:$(basename "$digest")"); done
 
             echo "::group::$version -> ${tags[*]}"
