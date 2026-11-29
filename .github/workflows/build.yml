@@ -1,0 +1,271 @@
+name: Build images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - flutter-versions.yml
+      - sdk/**
+      - .github/workflows/build.yml
+  pull_request:
+    paths:
+      - flutter-versions.yml
+      - sdk/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Build only this Flutter release (e.g. 3.38.5) instead of flutter-versions.yml.
+          Only its version tag is pushed; stable, beta and latest don't move.
+        required: false
+        type: string
+
+# A manual build of one version gets its own group so it doesn't cancel a
+# pending build of flutter-versions.yml, or the other way round.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/flutter
+  # Only main publishes images. Pull requests and other branches build and test without pushing.
+  PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # One image per distinct version, tagged with the version (with "+"
+      # replaced, since Docker tags can't contain it), its channels, and
+      # "latest" for stable. A manual version input gets its version tag only.
+      # yq and jq are preinstalled on the runner.
+      - name: Plan images
+        id: plan
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            # A version number only, so a channel name like "stable" can't be used to move a channel tag
+            if ! [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$ ]]; then
+              echo "::error::'$INPUT_VERSION' isn't a Flutter release version such as 3.38.5"
+              exit 1
+            fi
+            images="$(jq --null-input --compact-output --arg v "$INPUT_VERSION" \
+              '[{version: $v, tags: ("type=raw,value=" + ($v | gsub("\\+"; "-")))}]')"
+            echo "images=$images" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          images="$(yq --output-format=json flutter-versions.yml | jq --compact-output '
+            to_entries
+            | group_by(.value | tostring)
+            | map({
+                version: (.[0].value | tostring),
+                tags: (
+                  [(.[0].value | tostring | gsub("\\+"; "-"))]
+                  + map(.key)
+                  + (if any(.[]; .key == "stable") then ["latest"] else [] end)
+                  | map("type=raw,value=" + .)
+                  | join("\n")
+                )
+              })
+          ')"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  # Builds each version on a native runner per architecture, tests it, and on
+  # main pushes it untagged. The merge job below adds the tags.
+  build:
+    needs: plan
+    name: flutter ${{ matrix.image.version }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    env:
+      TEST_IMAGE: flutter-test:${{ matrix.arch }}
+    steps:
+      # The image is several GB; the runner's preinstalled toolchains aren't needed
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: ${{ matrix.image.tags }}
+          flavor: latest=false
+          labels: |
+            org.opencontainers.image.title=Flutter ${{ matrix.image.version }}
+            org.opencontainers.image.description=Flutter SDK ${{ matrix.image.version }} with the Android SDK
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: sdk
+          platforms: ${{ matrix.platform }}
+          build-args: FLUTTER_VERSION=${{ matrix.image.version }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ env.TEST_IMAGE }}
+          load: true
+
+      - name: "Smoke test: create an app and run flutter test"
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke"
+          docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -w /smoke "$TEST_IMAGE" bash -euo pipefail -c '
+            flutter create --platforms android app
+            cd app
+            flutter test
+          '
+
+      # Required on amd64. On arm64 it's informational for now: Google ships
+      # some Linux Android build tools (aapt2, the NDK) for x86_64 only.
+      - name: "Smoke test: build a debug APK"
+        continue-on-error: ${{ matrix.arch == 'arm64' }}
+        run: docker run --rm -v "$RUNNER_TEMP/smoke:/smoke" -w /smoke/app "$TEST_IMAGE" flutter build apk --debug
+
+      - name: Log in to GitHub Container Registry
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same inputs as the Build step, so every layer comes from its cache
+      - name: Push by digest
+        id: push
+        if: env.PUSH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: sdk
+          platforms: ${{ matrix.platform }}
+          build-args: FLUTTER_VERSION=${{ matrix.image.version }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Attach a software bill of materials next to the default provenance attestation
+          sbom: true
+
+      - name: Save digest
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.image.version }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Points the version and channel tags at both architectures at once. Runs per
+  # version, so a failure in one version doesn't block publishing the others.
+  merge:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    name: tag flutter ${{ matrix.image.version }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-${{ matrix.image.version }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      # Only tag when both architectures built and passed their tests
+      - name: Check both architectures were pushed
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          count="$(ls | wc -l)"
+          if [ "$count" -ne 2 ]; then
+            echo "::error::Expected 2 digests (amd64, arm64) for ${{ matrix.image.version }}, found $count"
+            exit 1
+          fi
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: ${{ matrix.image.tags }}
+          flavor: latest=false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create multi-arch tags
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          META_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          docker buildx imagetools create \
+            $(jq --raw-output '.tags | map("--tag " + .) | join(" ")' <<<"$META_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Inspect
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+  # Merges the Check Flutter versions PR once every build and test above passed.
+  # Uses BOT_TOKEN (a personal access token) because a merge made with
+  # GITHUB_TOKEN wouldn't trigger this workflow on main, so nothing would be published.
+  automerge:
+    needs: build
+    if: >-
+      github.event_name == 'pull_request'
+      && github.head_ref == 'chore/update-flutter-versions'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    name: auto-merge version update
+    runs-on: ubuntu-latest
+    permissions: {} # GITHUB_TOKEN isn't used; the merge uses BOT_TOKEN
+    steps:
+      - name: Merge pull request
+        env:
+          GH_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::BOT_TOKEN secret isn't set, so this PR has to be merged by hand."
+            exit 0
+          fi
+          gh pr merge "$PR_URL" --squash --delete-branch

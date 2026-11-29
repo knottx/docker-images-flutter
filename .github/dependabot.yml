@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Keep the actions used in .github/workflows up to date
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Keep the base image digest in sdk/Dockerfile up to date
+  - package-ecosystem: docker
+    directory: /sdk
+    schedule:
+      interval: weekly

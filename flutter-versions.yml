@@ -1,0 +1,7 @@
+# Current Flutter release on each channel.
+#
+# The build workflow builds one image per distinct version and tags it with
+# the version, its channel, and `latest` for the stable channel.
+# Kept up to date by .github/workflows/check_flutter_versions.yml.
+stable: "3.50.1"
+beta: "3.51.0-0.2.pre"
