@@ -4,4 +4,4 @@
 # the version, its channel, and `latest` for the stable channel.
 # Kept up to date by .github/workflows/check_flutter_versions.yml.
 stable: "3.50.3"
-beta: "3.51.0-0.3.pre"
+beta: "3.52.0-0.1.pre"
