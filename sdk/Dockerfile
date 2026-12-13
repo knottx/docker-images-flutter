@@ -4,7 +4,7 @@
 # Pinned by digest so every build uses the same base. Dependabot opens a PR when
 # the tag gets a new digest (e.g. OS security updates), and merging it rebuilds
 # every image.
-FROM eclipse-temurin:17-jdk-noble@sha256:bdd7eeee8f2259194d39a9525f09abfddcb97a7bdc6fcd97de6f83652e80f772
+FROM eclipse-temurin:17-jdk-noble@sha256:1f007816337aa8825999d48a14f2891baee0a52fafe572c17d0b88ddb4163158
 
 # Android command-line tools build number and SHA-256, from
 # https://developer.android.com/studio#command-line-tools-only
